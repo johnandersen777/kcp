@@ -44,6 +44,15 @@ import (
 //go:embed *.yaml
 var raw embed.FS
 
+const (
+	// crdUnseenAfter is how long a created CRD may lack a NamesAccepted condition before it is written again; each
+	// further write waits twice as long, up to crdUnseenMax.
+	crdUnseenAfter = 5 * time.Second
+	crdUnseenMax   = time.Minute
+	// crdTouchedAnnotation records that write; the next bootstrap's update of the CRD removes it.
+	crdTouchedAnnotation = "bootstrap.kcp.io/touched"
+)
+
 // CreateFromFS creates the given CRDs using the target client from the
 // provided filesystem and waits for it to become established. This call is blocking.
 func CreateFromFS(ctx context.Context, client apiextensionsv1client.CustomResourceDefinitionInterface, fs embed.FS, grs ...metav1.GroupResource) error {
@@ -159,6 +168,8 @@ func CreateSingle(ctx context.Context, client apiextensionsv1client.CustomResour
 
 	logger.Info("waiting for CRD to be established")
 	var lastMsg string
+	lastSeen := time.Now()
+	unseenAfter := crdUnseenAfter
 	err = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
 		crd, err := client.Get(ctx, rawCRD.Name, metav1.GetOptions{})
 		if err != nil {
@@ -166,6 +177,28 @@ func CreateSingle(ctx context.Context, client apiextensionsv1client.CustomResour
 				return false, fmt.Errorf("CRD %s was deleted before being established", rawCRD.Name)
 			}
 			return false, fmt.Errorf("error fetching CRD %s: %w", rawCRD.Name, err)
+		}
+		if crdhelpers.FindCRDCondition(crd, apiextensionsv1.NamesAccepted) != nil {
+			lastSeen = time.Now()
+		} else if waited := time.Since(lastSeen); waited >= unseenAfter {
+			// The naming and establishing controllers act on their CRD informer only. A storage backend can drop the
+			// watch event of the create (kine v0.17.1 does for a row that commits after a watch's start snapshot with
+			// an id at or below it), and then no controller ever sees this CRD. A write gives them a new event.
+			lastSeen = time.Now()
+			unseenAfter = min(2*unseenAfter, crdUnseenMax)
+			touched := crd.DeepCopy()
+			if touched.Annotations == nil {
+				touched.Annotations = map[string]string{}
+			}
+			touched.Annotations[crdTouchedAnnotation] = lastSeen.UTC().Format(time.RFC3339Nano)
+			switch _, err := client.Update(ctx, touched, metav1.UpdateOptions{}); {
+			case err == nil:
+				logger.Info("CRD not seen by its controllers; wrote it again", "waited", waited.Round(time.Millisecond).String())
+			case apierrors.IsConflict(err):
+				logger.Info("CRD not seen by its controllers; it was written meanwhile", "waited", waited.Round(time.Millisecond).String())
+			default:
+				logger.Info("CRD not seen by its controllers; writing it again failed, will retry", "err", err.Error(), "next", unseenAfter.String())
+			}
 		}
 		var reason string
 		condition := crdhelpers.FindCRDCondition(crd, apiextensionsv1.Established)
