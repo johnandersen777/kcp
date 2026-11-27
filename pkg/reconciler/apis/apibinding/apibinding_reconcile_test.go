@@ -176,10 +176,38 @@ func TestReconcileBinding(t *testing.T) {
 				},
 			},
 		}
+
+		newerWidgetsAPIResourceSchema = &apisv1alpha1.APIResourceSchema{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "newer.widgets.kcp.io",
+				UID:  "newerwidgetsuid",
+			},
+			Spec: apisv1alpha1.APIResourceSchemaSpec{
+				Group: "kcp.io",
+				Names: apiextensionsv1.CustomResourceDefinitionNames{
+					Plural:   "widgets",
+					Singular: "widget",
+					Kind:     "Widget",
+					ListKind: "WidgetList",
+				},
+				Scope: "Namespace",
+				Versions: []apisv1alpha1.APIResourceVersion{
+					{
+						Name:    "v1",
+						Served:  true,
+						Storage: true,
+						Schema: runtime.RawExtension{
+							Raw: []byte(`{"description":"foo","type":"object"}`),
+						},
+					},
+				},
+			},
+		}
 	)
 
 	todaywidgetsuid := withName(newCRD("kcp.io", "widgets"), "todaywidgetsuid")
 	anotherwidgetsuid := withName(newCRD("kcp.io", "widgets"), "anotherwidgetsuid")
+	newerwidgetsuid := withName(newCRD("kcp.io", "widgets"), "newerwidgetsuid")
 	uid1 := withName(newCRD("someresources.mygroup", "todays"), "uid1")
 	uid2 := withName(newCRD("someresources.anothergroup", "todays"), "uid2")
 
@@ -545,6 +573,40 @@ func TestReconcileBinding(t *testing.T) {
 				completed: true,
 			},
 		},
+		// Regression for the v0.0.5 promote: a gateway upgraded in place kept its APIBindings on the old
+		// APIResourceSchema revision after the APIExport named a newer one, so newly added CRD fields (the
+		// cluster and node claim `mem`) were pruned and prod 0001:run saw a 3 vCPU, no-memory node. A
+		// binding event (an annotation touch from the upgrade) must move the bound resource to the export's
+		// current schema without deleting the binding.
+		"Rebinding moves an existing bound resource to the export's new schema revision": {
+			logicalCluster: withResourceBindings(newLogicalCluster(), ResourceBindingsAnnotation{}),
+			apiBinding: rebinding.DeepCopy().
+				WithExportReference(logicalcluster.NewPath("org:some-workspace"), "updated-export").
+				Build(),
+			crds: map[logicalcluster.Name][]*apiextensionsv1.CustomResourceDefinition{
+				SystemBoundCRDsClusterName: {withEstablished(withStoredVersions(newerwidgetsuid, "v1"))},
+			},
+			wantAPIExportValid: wantAPIExportValid{
+				valid: true,
+			},
+			wantReady:      true,
+			wantPhaseBound: true,
+			wantInitialBindingComplete: wantInitialBindingComplete{
+				completed: true,
+			},
+			wantBoundResources: []apisv1alpha2.BoundAPIResource{
+				{
+					Group:    "kcp.io",
+					Resource: "widgets",
+					Schema: apisv1alpha2.BoundAPIResourceSchema{
+						Name:         "newer.widgets.kcp.io",
+						UID:          "newerwidgetsuid",
+						IdentityHash: "hash-upd",
+					},
+					StorageVersions: []string{"v0", "v1"},
+				},
+			},
+		},
 	}
 
 	for testName, tc := range tests {
@@ -637,6 +699,27 @@ func TestReconcileBinding(t *testing.T) {
 						},
 					},
 				},
+				"updated-export": {
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{
+							logicalcluster.AnnotationKey: "org-some-workspace",
+						},
+						Name: "updated-export",
+					},
+					Spec: apisv1alpha2.APIExportSpec{
+						Resources: []apisv1alpha2.ResourceSchema{
+							{
+								Name:   "widgets",
+								Group:  "kcp.io",
+								Schema: "newer.widgets.kcp.io",
+								Storage: apisv1alpha2.ResourceSchemaStorage{
+									CRD: &apisv1alpha2.ResourceSchemaStorageCRD{},
+								},
+							},
+						},
+					},
+					Status: apisv1alpha2.APIExportStatus{IdentityHash: "hash-upd"},
+				},
 				"permission-claims-only": {
 					ObjectMeta: metav1.ObjectMeta{
 						Annotations: map[string]string{
@@ -674,6 +757,7 @@ func TestReconcileBinding(t *testing.T) {
 				},
 				"today.widgets.kcp.io":   todayWidgetsAPIResourceSchema,
 				"another.widgets.kcp.io": someOtherWidgetsAPIResourceSchema,
+				"newer.widgets.kcp.io":   newerWidgetsAPIResourceSchema,
 			}
 
 			c := &controller{
