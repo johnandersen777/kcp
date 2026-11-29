@@ -24,7 +24,20 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"k8s.io/client-go/tools/leaderelection"
 )
+
+// TestLeaderElectionTiming holds the constants to client-go's rule: RunOrDie panics on a
+// configuration that breaks it, and only when the election starts.
+func TestLeaderElectionTiming(t *testing.T) {
+	if leaderElectionLeaseDuration <= leaderElectionRenewDeadline {
+		t.Errorf("lease duration %s must be greater than the renew deadline %s", leaderElectionLeaseDuration, leaderElectionRenewDeadline)
+	}
+	if jittered := time.Duration(leaderelection.JitterFactor * float64(leaderElectionRetryPeriod)); leaderElectionRenewDeadline <= jittered {
+		t.Errorf("renew deadline %s must be greater than the retry period times the jitter factor, %s", leaderElectionRenewDeadline, jittered)
+	}
+}
 
 // oldLeaderCallbacksEnv, when set, runs these tests on the callback bodies from before
 // startLeading (no lock, the term's context not looked at). The tests of a lost term, a late

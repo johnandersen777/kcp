@@ -912,6 +912,33 @@ func (s *Server) WaitForPhase1Finished() {
 	<-s.rootPhase1FinishedCh
 }
 
+// The timing of the controllers' leader election.
+//
+// leaderElectionLeaseDuration is how long a rival waits, by its own clock, after the last
+// renewal it saw before it takes the lease, and leaderElectionRetryPeriod is the pause between
+// two tries. Both are as they were.
+//
+// leaderElectionRenewDeadline is how long the leader goes on trying to renew before it gives
+// leadership up and stops every controller. It was 5 s: one lease update slower than that
+// ended the term, and on a slow host (API writes of 3 to 17 s seen) a kcp with no rival tore
+// down and reinstalled all its controllers again and again. At 40 s:
+//
+//   - the lock's client gives one request half of it, 20 s (resourcelock.NewFromKubeconfig,
+//     which was passed 30 s and so gave a request 15 s the 5 s deadline never let it use): the
+//     slowest write seen fits in one try, and a hung request leaves time for a second;
+//   - a leader that cannot reach the store stops at most 42 s after its last renewal (the
+//     retry period, then the deadline), 18 s before a rival may take the lease;
+//   - the ratio of lease duration to renew deadline, which is the clock rate skew between
+//     replicas client-go tolerates, is 1.5, the ratio of the Kubernetes control plane
+//     components' defaults (15 s and 10 s). It was 12.
+//
+// client-go requires LeaseDuration > RenewDeadline > RetryPeriod * JitterFactor (1.2).
+const (
+	leaderElectionLeaseDuration = 60 * time.Second
+	leaderElectionRenewDeadline = 40 * time.Second
+	leaderElectionRetryPeriod   = 2 * time.Second
+)
+
 func (s *Server) leaderElectAndStartControllers(ctx context.Context, id string, leaseconfig, controllerConfig *rest.Config, gvrs map[schema.GroupVersionResource]replication.ReplicatedGVR) {
 	logger := klog.FromContext(ctx).WithValues("identity", id)
 
@@ -922,7 +949,7 @@ func (s *Server) leaderElectAndStartControllers(ctx context.Context, id string, 
 			Identity: id,
 		},
 		leaseconfig,
-		time.Second*30,
+		leaderElectionRenewDeadline,
 	)
 
 	if err != nil {
@@ -945,9 +972,9 @@ loop:
 			electionLogger.Info("(re-)starting leader election")
 			leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
 				Lock:          rl,
-				LeaseDuration: time.Second * 60,
-				RenewDeadline: time.Second * 5,
-				RetryPeriod:   time.Second * 2,
+				LeaseDuration: leaderElectionLeaseDuration,
+				RenewDeadline: leaderElectionRenewDeadline,
+				RetryPeriod:   leaderElectionRetryPeriod,
 				Callbacks: leaderelection.LeaderCallbacks{
 					OnStartedLeading: func(leaderElectionCtx context.Context) {
 						electionLogger.Info("started leading")
