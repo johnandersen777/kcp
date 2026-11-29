@@ -88,10 +88,12 @@ type Server struct {
 
 	// controllers are leader-elected: on a multi-replica shard only the elected leader runs
 	// them, and they are (re-)installed and started on every leadership acquisition.
-	// One leadership term owns one set: controllersLock is held across a term's install and
-	// start and across the uninstall at its end (see startLeading).
-	controllers     map[string]*controllerWrapper
-	controllersLock sync.Mutex
+	// One leadership term starts one set, once: controllersLock is held across a term's install
+	// and start and across the uninstall at its end, and controllersStarted says a term has
+	// started the registered set (see startLeading).
+	controllers        map[string]*controllerWrapper
+	controllersLock    sync.Mutex
+	controllersStarted bool
 	// controllersWithoutLeaderElection run on every replica, independent of leader election.
 	// They are reserved for controllers that only maintain per-process, in-memory state (and
 	// never write to storage) which that replica's own API server depends on.
@@ -257,6 +259,10 @@ func NewServer(c CompletedConfig) (*Server, error) {
 func (s *Server) uninstallControllers() {
 	s.controllersLock.Lock()
 	defer s.controllersLock.Unlock()
+	if !s.controllersStarted {
+		// A complete set no term has started stays for the next term (see startLeading).
+		return
+	}
 	s.dropControllers()
 }
 
@@ -265,6 +271,23 @@ func (s *Server) dropControllers() {
 	for key := range s.controllers {
 		delete(s.controllers, key)
 	}
+	s.controllersStarted = false
+}
+
+// installAll runs install and leaves either its complete set registered or none: a set an
+// error or a panic left half built is never kept. The caller holds controllersLock.
+func (s *Server) installAll(install func() error) error {
+	complete := false
+	defer func() {
+		if !complete {
+			s.dropControllers()
+		}
+	}()
+	if err := install(); err != nil {
+		return err
+	}
+	complete = true
+	return nil
 }
 
 // startLeading is the OnStartedLeading callback of one leadership term: it installs the
@@ -279,29 +302,39 @@ func (s *Server) dropControllers() {
 // again, so kcp kept leading with no controllers.
 //
 // controllersLock makes a term's install and start one step, and a term whose context is done
-// starts nothing: the set it installed is dropped, never started, and the next term installs
-// its own. A started set is never started again: uninstallControllers drops it at the end of
-// its term, after this callback has returned.
+// starts nothing. A set is started once: controllersStarted marks it, and uninstallControllers
+// drops a started set at the end of its term, after this callback has returned.
+//
+// A term lost during its install keeps the complete, unstarted set for the next term, which
+// starts it with no install of its own. The install runs on the process context, like the one
+// Run does before any term, so nothing binds the set to the term that built it. Dropping it
+// instead would leave its handlers on the shared informers and its queues open for the life of
+// the process (a queue is shut down only by a started controller), and a host that stays slow
+// would lose every term during the install and never start a controller.
 func (s *Server) startLeading(leaderElectionCtx context.Context, install func() error) error {
 	s.controllersLock.Lock()
 	defer s.controllersLock.Unlock()
 
 	logger := klog.FromContext(leaderElectionCtx)
 	if leaderElectionCtx.Err() != nil {
-		// What is registered now, if anything, is another term's.
+		// What is registered now, if anything, is another term's or the next term's.
 		logger.Info("leadership lost before the controllers were started, starting none")
 		return nil
 	}
+	if s.controllersStarted {
+		// Not reached while OnStoppedLeading ends every term; a started set cannot run again.
+		s.dropControllers()
+	}
 	if len(s.controllers) == 0 {
-		if err := install(); err != nil {
+		if err := s.installAll(install); err != nil {
 			return err
 		}
 		if leaderElectionCtx.Err() != nil {
-			s.dropControllers()
-			logger.Info("leadership lost while the controllers were installed, dropping them unstarted")
+			logger.Info("leadership lost while the controllers were installed, keeping them unstarted for the next term")
 			return nil
 		}
 	}
+	s.controllersStarted = true
 	s.startControllers(leaderElectionCtx)
 	return nil
 }
