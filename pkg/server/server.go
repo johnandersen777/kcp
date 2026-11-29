@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sync"
 	"time"
 
 	extensionsapiserver "k8s.io/apiextensions-apiserver/pkg/apiserver"
@@ -87,7 +88,10 @@ type Server struct {
 
 	// controllers are leader-elected: on a multi-replica shard only the elected leader runs
 	// them, and they are (re-)installed and started on every leadership acquisition.
-	controllers map[string]*controllerWrapper
+	// One leadership term owns one set: controllersLock is held across a term's install and
+	// start and across the uninstall at its end (see startLeading).
+	controllers     map[string]*controllerWrapper
+	controllersLock sync.Mutex
 	// controllersWithoutLeaderElection run on every replica, independent of leader election.
 	// They are reserved for controllers that only maintain per-process, in-memory state (and
 	// never write to storage) which that replica's own API server depends on.
@@ -251,9 +255,55 @@ func NewServer(c CompletedConfig) (*Server, error) {
 
 /* Deregister the controllers when the leader election is lost. */
 func (s *Server) uninstallControllers() {
+	s.controllersLock.Lock()
+	defer s.controllersLock.Unlock()
+	s.dropControllers()
+}
+
+// dropControllers empties the registered set. The caller holds controllersLock.
+func (s *Server) dropControllers() {
 	for key := range s.controllers {
 		delete(s.controllers, key)
 	}
+}
+
+// startLeading is the OnStartedLeading callback of one leadership term: it installs the
+// controllers when none are registered and starts them on the term's context.
+//
+// client-go runs the callback in its own goroutine and does not wait for it, so the callback
+// of a term that is over can still run while the term's OnStoppedLeading runs, and while the
+// next term's callback runs. Without a lock a slow install wrote into the map uninstallControllers
+// had just emptied; the next term found it half built, skipped its own install and started
+// what was there; the late callback then started the whole map on its cancelled context. A
+// controller started on a cancelled context shuts its queue down on return and never runs
+// again, so kcp kept leading with no controllers.
+//
+// controllersLock makes a term's install and start one step, and a term whose context is done
+// starts nothing: the set it installed is dropped, never started, and the next term installs
+// its own. A started set is never started again: uninstallControllers drops it at the end of
+// its term, after this callback has returned.
+func (s *Server) startLeading(leaderElectionCtx context.Context, install func() error) error {
+	s.controllersLock.Lock()
+	defer s.controllersLock.Unlock()
+
+	logger := klog.FromContext(leaderElectionCtx)
+	if leaderElectionCtx.Err() != nil {
+		// What is registered now, if anything, is another term's.
+		logger.Info("leadership lost before the controllers were started, starting none")
+		return nil
+	}
+	if len(s.controllers) == 0 {
+		if err := install(); err != nil {
+			return err
+		}
+		if leaderElectionCtx.Err() != nil {
+			s.dropControllers()
+			logger.Info("leadership lost while the controllers were installed, dropping them unstarted")
+			return nil
+		}
+	}
+	s.startControllers(leaderElectionCtx)
+	return nil
 }
 
 /* Registering all controllers and informers before starting informers. */
@@ -868,13 +918,12 @@ loop:
 				Callbacks: leaderelection.LeaderCallbacks{
 					OnStartedLeading: func(leaderElectionCtx context.Context) {
 						electionLogger.Info("started leading")
-						if len(s.controllers) == 0 {
-							if err = s.installControllers(ctx, controllerConfig, gvrs); err != nil {
-								logger.Error(err, "error in re-registering controllers")
-								klog.FlushAndExit(klog.ExitFlushTimeout, 1)
-							}
+						if err := s.startLeading(leaderElectionCtx, func() error {
+							return s.installControllers(ctx, controllerConfig, gvrs)
+						}); err != nil {
+							logger.Error(err, "error in re-registering controllers")
+							klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 						}
-						s.startControllers(leaderElectionCtx)
 					},
 					OnStoppedLeading: func() {
 						s.uninstallControllers()
