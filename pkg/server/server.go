@@ -65,6 +65,7 @@ import (
 	"github.com/kcp-dev/kcp/pkg/reconciler/cache/replication"
 	"github.com/kcp-dev/kcp/pkg/reconciler/kubequota"
 	"github.com/kcp-dev/kcp/pkg/server/aggregatingcrdversiondiscovery"
+	"github.com/kcp-dev/kcp/pkg/server/crdestablish"
 	"github.com/kcp-dev/kcp/pkg/server/options/batteries"
 	"github.com/kcp-dev/kcp/pkg/server/virtualresources"
 
@@ -122,6 +123,9 @@ func NewServer(c CompletedConfig) (*Server, error) {
 	s.ApiExtensions, err = c.ApiExtensions.New(genericapiserver.NewEmptyDelegateWithCustomHandler(notFoundHandler))
 	if err != nil {
 		return nil, fmt.Errorf("create api extensions: %v", err)
+	}
+	if err := crdestablish.Install(s.ApiExtensions.GenericAPIServer, s.ApiExtensions.Informers.Apiextensions().V1().CustomResourceDefinitions(), c.ApiExtensions.ExtraConfig.Client.ApiextensionsV1(), c.ApiExtensions.ExtraConfig.MasterCount); err != nil {
+		return nil, fmt.Errorf("create api extensions: %w", err)
 	}
 
 	gcpDelegate := s.ApiExtensions.GenericAPIServer

@@ -26,6 +26,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/kcp-dev/kcp/pkg/cache/server/bootstrap"
+	"github.com/kcp-dev/kcp/pkg/server/crdestablish"
 )
 
 type Server struct {
@@ -42,6 +43,9 @@ func NewServer(c CompletedConfig) (*Server, error) {
 	var err error
 	s.apiextensions, err = s.ApiExtensions.New(genericapiserver.NewEmptyDelegate())
 	if err != nil {
+		return nil, err
+	}
+	if err := crdestablish.Install(s.apiextensions.GenericAPIServer, s.apiextensions.Informers.Apiextensions().V1().CustomResourceDefinitions(), s.ApiExtensions.ExtraConfig.Client.ApiextensionsV1(), s.ApiExtensions.ExtraConfig.MasterCount); err != nil {
 		return nil, err
 	}
 	return s, nil
