@@ -91,7 +91,7 @@ func (c *Controllers) Complete(rootDir string) error {
 			if err != nil {
 				return fmt.Errorf("error converting service account private key to PEM format: %w", err)
 			}
-			if err := keyutil.WriteKey(c.SAController.ServiceAccountKeyFile, encoded); err != nil {
+			if err := writeFileAtomically(c.SAController.ServiceAccountKeyFile, encoded, 0600); err != nil {
 				return fmt.Errorf("error writing service account private key file %q: %w", c.SAController.ServiceAccountKeyFile, err)
 			}
 		} else if err != nil {
