@@ -408,6 +408,10 @@ func (o *Options) Complete(ctx context.Context, rootDir string) (*CompletedOptio
 		alternateDNS = append(alternateDNS, ip.String())
 	}
 
+	if err := setAsideUnfinishedSelfSignedPair(ctx, o.GenericControlPlane.SecureServing.SecureServingOptions, rootDir); err != nil {
+		return nil, err
+	}
+
 	completedGenericOptions, err := o.GenericControlPlane.Complete(ctx, alternateDNS, alternateIPs)
 	if err != nil {
 		return nil, err
