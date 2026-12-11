@@ -92,6 +92,7 @@ func (s *AdminAuthentication) AddFlags(fs *pflag.FlagSet) {
 // ApplyTo returns a new volatile kcp admin token.
 // It also returns a new shard admin token and its hash if the configured shard admin hash file is not present.
 // If the shard admin hash file is present only the shard admin hash is returned and the returned shard admin token is empty.
+// A new hash is stored by WriteKubeConfig, after the kubeconfig that holds its token.
 func (s *AdminAuthentication) ApplyTo(config *genericapiserver.Config) (volatileKcpAdminToken, shardAdminToken, volatileUserToken string, shardAdminTokenHash []byte, err error) {
 	// try to load existing token to reuse
 	shardAdminTokenHash, err = os.ReadFile(s.ShardAdminTokenHashFilePath)
@@ -99,11 +100,6 @@ func (s *AdminAuthentication) ApplyTo(config *genericapiserver.Config) (volatile
 		shardAdminToken = uuid.New().String()
 		sum := sha256.Sum256([]byte(shardAdminToken))
 		shardAdminTokenHash = sum[:]
-
-		//nolint:gosec // G703 user-provided path is intentional
-		if err := os.WriteFile(s.ShardAdminTokenHashFilePath, shardAdminTokenHash, 0600); err != nil {
-			return "", "", "", nil, err
-		}
 	}
 
 	volatileKcpAdminToken = uuid.New().String()
@@ -155,6 +151,7 @@ func (s *AdminAuthentication) WriteKubeConfig(config genericapiserver.CompletedC
 	externalCACert, _ := config.SecureServing.Cert.CurrentCertKeyContent()
 	externalKubeConfigHost := fmt.Sprintf("https://%s", config.ExternalAddress)
 
+	newShardAdminToken := shardAdminToken != ""
 	if shardAdminToken == "" { // shard admin token has been generated previously, we have to read it from kubeconfig
 		// The same token will be used: retrieve it, but only if its hash matches the stored token hash.
 		existingExternalKubeConfig, err := clientcmd.LoadFromFile(s.KubeConfigPath)
@@ -179,7 +176,20 @@ func (s *AdminAuthentication) WriteKubeConfig(config genericapiserver.CompletedC
 	}
 
 	externalKubeConfig := createKubeConfig(kcpAdminToken, shardAdminToken, userToken, externalKubeConfigHost, "", externalCACert)
-	return clientcmd.WriteToFile(*externalKubeConfig, s.KubeConfigPath)
+	content, err := clientcmd.Write(*externalKubeConfig)
+	if err != nil {
+		return err
+	}
+	// The kubeconfig holds the only copy of a new shard admin token, so it is
+	// written before the hash: a process stopped in between leaves no hash, and
+	// the next start makes a new token instead of refusing a hash it cannot match.
+	if err := writeFileAtomically(s.KubeConfigPath, content, 0600); err != nil {
+		return err
+	}
+	if newShardAdminToken {
+		return writeFileAtomically(s.ShardAdminTokenHashFilePath, shardAdminTokenHash, 0600)
+	}
+	return nil
 }
 
 func createKubeConfig(kcpAdminToken, shardAdminToken, userToken, baseHost, tlsServerName string, caData []byte) *clientcmdapi.Config {
